@@ -1,17 +1,14 @@
 # Dependencies
 node_modules/
-package-lock.json
-pnpm-lock.yaml
-yarn.lock
 
 # Build output
+# 注意：只忽略真正的构建产物。my-extension/build/ 下是构建脚本源码，必须进 Git。
 dist/
-build/
 out/
+*.tsbuildinfo
 
-# Sensitive
+# Sensitive runtime configuration
 config.json
-test.js
 
 # Snapshots
 project-snapshot*.md
@@ -33,22 +30,13 @@ Thumbs.db
 tmp/
 temp/
 *.tmp
-# 备份文件（含旧版本，不进 Git）
 *.bak
 *.bak-*
 
-# 临时补丁脚本
-ai-test/patch-*.cjs
-ai-test/patch.js
+# One-off local patch scripts (legacy; not part of the build)
 my-extension/patch-*.cjs
 my-extension/patch-*.js
 
-# 测试脚本（防止 Key 泄露）
-ai-test/test-function-calling.js
-ai-test/test.js
-
-# AI 服务端（半开源，核心逻辑不公开）
-ai-test/
-
-# AI 服务端（半开源，核心逻辑不公开）
+# 闭源 AI 服务端：源码不随仓库发布。
+# 发布包通过 ai-desktop 的 extraResources 携带 bridge-server.exe，见 README。
 ai-test/

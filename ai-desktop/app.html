@@ -1,4 +1,4 @@
-﻿<!DOCTYPE html>
+<!DOCTYPE html>
 <html>
 <head>
   <meta charset="UTF-8">
@@ -51,7 +51,7 @@
       <div class="manual-alert" id="btnOpenManualFromSetup"><span>⚠️ 新手请务必观看使用手册！</span><span>点击查看 →</span></div>
       <div id="edaStatus" style="font-size: 13px; font-weight: bold; text-align: center; margin-bottom: 15px; color: #f44336;">❌ 未检测到嘉立创 EDA，请先打开 EDA</div>
       <label>API Key (阿里云百炼)</label>
-      <input type="text" id="apiKeyInput" placeholder="填入 sk- 开头的 API Key" />
+      <input type="password" id="apiKeyInput" placeholder="填入 sk- 开头的 API Key" autocomplete="off" />
       <label>选择大模型</label>
       <select id="modelSelect"><option value="qwen-plus">qwen-plus (推荐)</option><option value="qwen-turbo">qwen-turbo (极速)</option></select>
       <label class="remember-box"><input type="checkbox" id="rememberApi" checked />保留本地 API Key</label>
@@ -90,11 +90,11 @@
       <h4>第一步：新建工程</h4>
       <p>在嘉立创 EDA 专业版点击「文件 -> 新建工程」，进入空白原理图。</p>
       <h4>第二步：导入插件</h4>
-      <p>点击顶部 <span class="highlight">高级 -> 扩展管理器 -> 加载</span>，选择本目录下的 <span class="highlight">my-extension_v1.0.0.eext</span> 文件。</p>
-      <h4>第三步：配置外部交互</h4>
-      <p>在扩展管理器中点击 <span class="highlight">已安装</span>，找到插件点击 <span class="highlight">配置</span>，勾选「允许外部交互」。</p>
+      <p>点击顶部 <span class="highlight">高级 -> 扩展管理器 -> 加载</span>，选择插件包 <span class="highlight">my-extension_v1.0.1.eext</span>（源码目录中位于 <span class="highlight">my-extension/build/dist/</span>，或使用 Release 提供的插件包）。</p>
+      <h4>第三步：配置外部交互并连接 AI 服务</h4>
+      <p>在扩展管理器中点击 <span class="highlight">已安装</span>，找到插件点击 <span class="highlight">配置</span>，勾选「允许外部交互」。然后在原理图菜单点击 <span class="highlight">自动电路 → 连接 AI 服务</span>。</p>
       <h4>第四步：开始生成</h4>
-      <p>直接在悬浮球输入需求，或点击聊天框上方的<strong>快捷测试按钮</strong>，系统会自动连接并绘图。</p>
+      <p>直接在悬浮球输入需求，或点击聊天框上方的<strong>快捷测试按钮</strong>。生成期间 EDA 会显示进度，完成后会弹出执行报告。</p>
     </div>
   </div>
 
@@ -109,22 +109,41 @@
       document.getElementById(viewId).style.display = 'flex';
     }
 
+    let edaStatusTimer = null;
+    function startEdaPolling() {
+      if (edaStatusTimer) return;
+      edaStatusTimer = setInterval(async () => {
+        const isEdaRunning = await window.electronAPI.checkEda();
+        const edaEl = document.getElementById('edaStatus');
+        edaEl.style.color = isEdaRunning ? '#4caf50' : '#f44336';
+        edaEl.innerHTML = isEdaRunning ? '✅ 已检测到嘉立创 EDA 运行中' : '❌ 未检测到嘉立创 EDA，请先打开 EDA';
+      }, 2000);
+    }
+
+    function showSetup(message) {
+      showView('setupView');
+      window.electronAPI.resizeWindow('setup');
+      startEdaPolling();
+      if (message) {
+        const statusEl = document.getElementById('testStatus');
+        statusEl.style.color = 'red';
+        statusEl.innerText = message;
+      }
+    }
+
     window.addEventListener('DOMContentLoaded', async () => {
       const status = await window.electronAPI.checkConfig();
       if (status.ready) {
-        await window.electronAPI.startBackend();
-        document.body.className = 'ball-mode';
-        showView('ballView');
-        window.electronAPI.resizeWindow('ball');
+        const started = await window.electronAPI.startBackend();
+        if (started && started.ok) {
+          document.body.className = 'ball-mode';
+          showView('ballView');
+          window.electronAPI.resizeWindow('ball');
+          return;
+        }
+        showSetup('AI 引擎启动失败: ' + (started?.error || '未知错误'));
       } else {
-        showView('setupView');
-        window.electronAPI.resizeWindow('setup');
-        setInterval(async () => {
-          const isEdaRunning = await window.electronAPI.checkEda();
-          const edaEl = document.getElementById('edaStatus');
-          edaEl.style.color = isEdaRunning ? '#4caf50' : '#f44336';
-          edaEl.innerHTML = isEdaRunning ? '✅ 已检测到嘉立创 EDA 运行中' : '❌ 未检测到嘉立创 EDA，请先打开 EDA';
-        }, 2000);
+        showSetup('');
       }
     });
 
@@ -149,17 +168,23 @@
       });
 
       if (res.success) {
+        const started = await window.electronAPI.startBackend();
+        if (!started || !started.ok) {
+          statusEl.style.color = 'red';
+          statusEl.innerText = 'AI 引擎启动失败: ' + (started?.error || '未知错误');
+          document.getElementById('btnTestSave').disabled = false;
+          return;
+        }
         statusEl.style.color = 'green'; statusEl.innerText = '验证通过！';
         document.getElementById('setupForm').style.display = 'none';
         document.getElementById('setupSuccess').style.display = 'block';
-        await window.electronAPI.startBackend();
         setTimeout(async () => {
            document.body.className = 'ball-mode'; showView('ballView');
            window.electronAPI.resizeWindow('ball');
-           await window.electronAPI.toggleExpand(true); 
+           await window.electronAPI.toggleExpand(true);
         }, 2000);
       } else {
-        statusEl.style.color = 'red'; statusEl.innerText = '验证失败: ' + res.error; 
+        statusEl.style.color = 'red'; statusEl.innerText = '验证失败: ' + res.error;
         document.getElementById('btnTestSave').disabled = false;
       }
     });
@@ -198,7 +223,7 @@
       ws.onclose = () => { 
         wsConnected = false; 
         if (retryCount === 0) addMessage('system', '正在连接 AI 引擎，请稍候...');
-        else if (retryCount === 3) addMessage('system', '连接断开。请确保 EDA 插件已启动，且 config.json 没问题。');
+        else if (retryCount === 3) addMessage('system', '连接断开。请确认 EDA 插件已点击“自动电路 → 连接 AI 服务”，并查看服务器日志 server.log。');
         retryCount++;
         setTimeout(connectWS, 3000); 
       };

@@ -1,52 +1,137 @@
-const { app, BrowserWindow, ipcMain, screen, dialog } = require('electron');
+const { app, BrowserWindow, ipcMain, screen, dialog, safeStorage } = require('electron');
 const { exec, execSync, spawn } = require('child_process');
 const path = require('path');
 const fs = require('fs');
 
-// 🌟 暂时移除单例锁，确保每次双击都能启动
-// const gotTheLock = app.requestSingleInstanceLock();
-// if (!gotTheLock) { app.quit(); }
+const DEFAULT_BASE_URL = 'https://dashscope.aliyuncs.com/compatible-mode/v1';
+const DEFAULT_MODEL = 'qwen-plus';
 
-const exeDir = app.isPackaged ? path.dirname(app.getPath('exe')) : __dirname;
-const baseDir = app.isPackaged ? path.join(exeDir, '..') : path.join(__dirname, '..');
-const configPath = path.join(baseDir, 'ai-test', 'config.json');
-const serverExePath = app.isPackaged ? path.join(baseDir, 'ai-test', 'bridge-server.exe') : 'node';
-const serverJsPath = app.isPackaged ? '' : path.join(baseDir, 'ai-test', 'bridge-server.js');
+// 单实例：双击第二次时聚焦已有窗口；带 --quit 时让正在运行的实例优雅退出。
+const gotTheLock = app.requestSingleInstanceLock();
+if (!gotTheLock) {
+  app.quit();
+}
 
 let mainWindow = null;
 let isExpanded = false;
 let backendProcess = null;
 let edaWasRunning = false;
 let dragging = false, dragInterval = null, lastCursor = { x: 0, y: 0 };
+let sessionApiKey = null;
+
+const devRoot = path.join(__dirname, '..');
+const devAiTestDir = path.join(devRoot, 'ai-test');
+
+function getConfigPath() {
+  return app.isPackaged
+    ? path.join(app.getPath('userData'), 'config.json')
+    : path.join(devAiTestDir, 'config.json');
+}
+
+function readConfig() {
+  try {
+    return JSON.parse(fs.readFileSync(getConfigPath(), 'utf-8'));
+  } catch (e) {
+    return null;
+  }
+}
+
+function writeConfig(cfg) {
+  const target = getConfigPath();
+  fs.mkdirSync(path.dirname(target), { recursive: true });
+  fs.writeFileSync(target, JSON.stringify(cfg, null, 2), 'utf-8');
+}
+
+function normalizeKey(key) {
+  return String(key || '').replace(/[\s"'`]/g, '');
+}
+
+function decryptStoredKey(cfg) {
+  if (!cfg) return '';
+  if (cfg.apiKey) return normalizeKey(cfg.apiKey);
+  if (cfg.apiKeyEnc && safeStorage.isEncryptionAvailable()) {
+    try {
+      return normalizeKey(safeStorage.decryptString(Buffer.from(cfg.apiKeyEnc, 'base64')));
+    } catch (e) {
+      return '';
+    }
+  }
+  return '';
+}
+
+function getEffectiveApiKey() {
+  if (sessionApiKey) return sessionApiKey;
+  return decryptStoredKey(readConfig());
+}
+
+function migrateConfigOnStartup() {
+  const cfg = readConfig();
+  if (!cfg || !cfg.apiKey) return;
+  const key = normalizeKey(cfg.apiKey);
+  if (!key) return;
+  // remember=false 表示不落盘：本次会话保留，磁盘上的明文立即移除。
+  if (cfg.remember === false) {
+    sessionApiKey = key;
+    delete cfg.apiKey;
+    delete cfg.apiKeyEnc;
+    try { writeConfig(cfg); } catch (e) {}
+    return;
+  }
+  // remember=true：Windows 上用 DPAPI 加密，失败则保留兼容的明文格式。
+  if (safeStorage.isEncryptionAvailable()) {
+    try {
+      cfg.apiKeyEnc = safeStorage.encryptString(key).toString('base64');
+      delete cfg.apiKey;
+      writeConfig(cfg);
+    } catch (e) {}
+  }
+}
+
+function resolveAiTestDir() {
+  const candidates = app.isPackaged
+    ? [
+      path.join(process.resourcesPath, 'ai-test'),
+      path.join(path.dirname(app.getPath('exe')), 'ai-test'),
+      path.join(path.dirname(app.getPath('exe')), '..', 'ai-test'),
+    ]
+    : [devAiTestDir];
+  return candidates.find((dir) => (
+    fs.existsSync(path.join(dir, 'bridge-server.exe'))
+    || fs.existsSync(path.join(dir, 'bridge-server.js'))
+  )) || null;
+}
 
 function createWindow() {
-  // 强制窗口显示在屏幕正中间
   const { width: sw, height: sh } = screen.getPrimaryDisplay().workAreaSize;
-  
   mainWindow = new BrowserWindow({
-    width: 400, height: 600, // 先强制大小
-    x: Math.round(sw/2 - 200), y: Math.round(sh/2 - 300), // 居中
+    width: 400, height: 600,
+    x: Math.round(sw / 2 - 200), y: Math.round(sh / 2 - 300),
     frame: false, transparent: true, resizable: false,
-    alwaysOnTop: true, skipTaskbar: false, hasShadow: false, show: true, // 强制显示
+    alwaysOnTop: true, skipTaskbar: false, hasShadow: false, show: true,
     webPreferences: {
       preload: path.join(__dirname, 'preload.js'),
       contextIsolation: true,
       nodeIntegration: false,
     },
   });
-  
-  mainWindow.loadFile('app.html');
-  
-  // 🌟 强制打开 F12 开发者工具，如果有报错你能直接看到
-  mainWindow.webContents.openDevTools({ mode: 'detach' });
-  
+
+  mainWindow.loadFile(path.join(__dirname, 'app.html'));
+
+  // 生产包不自动打开 DevTools；开发模式仍保留调试入口。
+  if (!app.isPackaged) {
+    mainWindow.webContents.openDevTools({ mode: 'detach' });
+  }
+
   mainWindow.once('ready-to-show', () => {
     mainWindow.show();
     mainWindow.focus();
   });
-  
+
   mainWindow.on('close', (e) => {
-    if (!app.isQuitting) { e.preventDefault(); mainWindow.hide(); }
+    if (!app.isQuitting) {
+      e.preventDefault();
+      mainWindow.hide();
+    }
   });
 }
 
@@ -70,68 +155,150 @@ function startPolling() {
       if (mainWindow) {
         const choice = dialog.showMessageBoxSync(mainWindow, {
           type: 'question', buttons: ['是，退出软件', '否，后台运行'],
-          title: 'EDA 已关闭', message: '检测到嘉立创 EDA 已关闭，是否需要退出 NLCE 并清理后台进程？'
+          title: 'EDA 已关闭', message: '检测到嘉立创 EDA 已关闭，是否需要退出 NLCE 并清理后台进程？',
         });
-        if (choice === 0) { app.isQuitting = true; app.quit(); }
+        if (choice === 0) {
+          app.isQuitting = true;
+          app.quit();
+        }
       }
     }
   }, 3000);
 }
 
+function killBackend() {
+  if (!backendProcess) return;
+  const pid = backendProcess.pid;
+  backendProcess = null;
+  try { execSync(`taskkill /pid ${pid} /T /F`, { windowsHide: true, stdio: 'ignore' }); } catch (e) {}
+}
+
 function startBackend() {
-  if (backendProcess) {
-    try { execSync(`taskkill /pid ${backendProcess.pid} /T /F`); } catch (e) {}
-    backendProcess = null;
+  killBackend();
+  const aiTestDir = resolveAiTestDir();
+  if (!aiTestDir) {
+    return { ok: false, error: '找不到 ai-test 目录（发布包需要包含 resources/ai-test）' };
   }
-  const cwd = app.isPackaged ? path.dirname(serverExePath) : path.dirname(serverJsPath);
-  const logPath = path.join(cwd, 'server.log');
+  const key = getEffectiveApiKey();
+  if (!key) {
+    return { ok: false, error: '没有可用的 API Key，请先完成配置' };
+  }
+
+  // 开发模式用当前 Electron 可执行文件设置 ELECTRON_RUN_AS_NODE 运行桥接，
+  // 避免额外要求系统 PATH 中存在 node。
+  const command = app.isPackaged ? path.join(aiTestDir, 'bridge-server.exe') : process.execPath;
+  const args = app.isPackaged ? [] : [path.join(aiTestDir, 'bridge-server.js')];
+  if (app.isPackaged && !fs.existsSync(command)) {
+    return { ok: false, error: '找不到 bridge-server.exe' };
+  }
+  if (!app.isPackaged && !fs.existsSync(args[0])) {
+    return { ok: false, error: '找不到 bridge-server.js' };
+  }
+
+  const cfg = readConfig() || {};
+  const logPath = app.isPackaged
+    ? path.join(app.getPath('userData'), 'server.log')
+    : path.join(aiTestDir, 'server.log');
   const logStream = fs.createWriteStream(logPath, { flags: 'a' });
   logStream.write(`\n--- 启动 AI 引擎: ${new Date().toLocaleString()} ---\n`);
 
-  if (app.isPackaged) {
-    backendProcess = spawn(serverExePath, [], { cwd, windowsHide: true });
-  } else {
-    backendProcess = spawn(serverExePath, [serverJsPath], { cwd, windowsHide: true });
-  }
+  const env = {
+    ...process.env,
+    NLCE_API_KEY: key,
+    NLCE_BASE_URL: cfg.baseURL || DEFAULT_BASE_URL,
+    NLCE_MODEL: cfg.model || DEFAULT_MODEL,
+  };
+  if (!app.isPackaged) env.ELECTRON_RUN_AS_NODE = '1';
 
-  backendProcess.stdout.on('data', (data) => logStream.write(`[Log] ${data.toString()}`));
-  backendProcess.stderr.on('data', (data) => logStream.write(`[Err] ${data.toString()}`));
-  backendProcess.on('error', (err) => logStream.write(`[Spawn Error] ${err.message}\n`));
-  backendProcess.on('close', (code) => logStream.write(`[Exit] 进程退出，代码: ${code}\n`));
+  const child = spawn(command, args, { cwd: aiTestDir, windowsHide: true, env });
+
+  backendProcess = child;
+  child.stdout.on('data', (data) => logStream.write(`[Log] ${data.toString()}`));
+  child.stderr.on('data', (data) => logStream.write(`[Err] ${data.toString()}`));
+  child.on('error', (err) => {
+    logStream.write(`[Spawn Error] ${err.message}\n`);
+  });
+  child.on('close', (code) => {
+    logStream.write(`[Exit] 进程退出，代码: ${code}\n`);
+    logStream.end();
+    if (backendProcess === child) backendProcess = null;
+  });
+
+  return { ok: true };
 }
 
 ipcMain.handle('check-config', async () => {
-  if (!fs.existsSync(configPath)) return { ready: false, reason: 'missing' };
-  try {
-    const config = JSON.parse(fs.readFileSync(configPath, 'utf-8'));
-    if (!config.apiKey || !config.apiKey.startsWith('sk-')) return { ready: false, reason: 'empty' };
-    return { ready: true, config };
-  } catch (e) { return { ready: false, reason: 'error' }; }
+  const cfg = readConfig();
+  const key = getEffectiveApiKey();
+  if (!key || !key.startsWith('sk-')) return { ready: false, reason: cfg ? 'empty' : 'missing' };
+  // 不把 API Key 返回给渲染进程。
+  return {
+    ready: true,
+    config: {
+      baseURL: cfg?.baseURL || DEFAULT_BASE_URL,
+      model: cfg?.model || DEFAULT_MODEL,
+      remember: cfg?.remember !== false,
+    },
+  };
 });
 
 ipcMain.handle('check-eda', async () => await checkEdaRunning());
 
 ipcMain.handle('save-and-test-config', async (event, configData) => {
+  const apiKey = normalizeKey(configData?.apiKey);
+  if (!apiKey || !apiKey.startsWith('sk-')) return { success: false, error: 'API Key 格式不正确' };
+  const baseURL = String(configData?.baseURL || DEFAULT_BASE_URL).replace(/[^\x20-\x7E]/g, '').trim();
+  const model = String(configData?.model || DEFAULT_MODEL).replace(/[^\x20-\x7E]/g, '').trim();
+
+  // 先验证，验证通过后才写入，避免错误 Key 覆盖原有可用配置。
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 15000);
   try {
-    fs.writeFileSync(configPath, JSON.stringify(configData, null, 2), 'utf-8');
-    const res = await fetch(`${configData.baseURL}/chat/completions`, {
+    const res = await fetch(`${baseURL}/chat/completions`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${configData.apiKey}` },
-      body: JSON.stringify({ model: configData.model, messages: [{ role: 'user', content: 'Hi' }], max_tokens: 5 })
+      headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${apiKey}` },
+      body: JSON.stringify({ model, messages: [{ role: 'user', content: 'Hi' }], max_tokens: 5 }),
+      signal: controller.signal,
     });
-    if (res.ok) return { success: true };
-    const err = await res.json();
-    return { success: false, error: err.error?.message || 'API Key 错误' };
-  } catch (e) { return { success: false, error: e.message }; }
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({}));
+      return { success: false, error: err.error?.message || `API 返回 HTTP ${res.status}` };
+    }
+  } catch (e) {
+    return { success: false, error: e.name === 'AbortError' ? 'API 连接超时' : e.message };
+  } finally {
+    clearTimeout(timer);
+  }
+
+  const remember = configData?.remember !== false;
+  sessionApiKey = apiKey;
+  const next = { baseURL, model, remember };
+  if (remember) {
+    if (safeStorage.isEncryptionAvailable()) {
+      try {
+        next.apiKeyEnc = safeStorage.encryptString(apiKey).toString('base64');
+      } catch (e) {
+        next.apiKey = apiKey;
+      }
+    } else {
+      next.apiKey = apiKey;
+    }
+  }
+  try {
+    writeConfig(next);
+  } catch (e) {
+    return { success: false, error: '配置写入失败: ' + e.message };
+  }
+  return { success: true };
 });
 
-ipcMain.handle('start-backend', () => { startBackend(); return true; });
+ipcMain.handle('start-backend', () => startBackend());
 
 ipcMain.handle('resize-window', (event, mode) => {
   if (!mainWindow) return;
   if (mode === 'setup') {
     const { width: sw, height: sh } = screen.getPrimaryDisplay().workAreaSize;
-    mainWindow.setBounds({ x: Math.round(sw/2 - 200), y: Math.round(sh/2 - 300), width: 400, height: 600 });
+    mainWindow.setBounds({ x: Math.round(sw / 2 - 200), y: Math.round(sh / 2 - 300), width: 400, height: 600 });
     mainWindow.show();
   } else if (mode === 'ball') {
     const [x, y] = mainWindow.getPosition();
@@ -168,27 +335,48 @@ ipcMain.handle('drag-start', () => {
     }
   }, 10);
 });
+
 ipcMain.handle('drag-end', () => {
   dragging = false;
   if (dragInterval) { clearInterval(dragInterval); dragInterval = null; }
 });
 
-ipcMain.handle('quit-app', () => { app.isQuitting = true; app.quit(); });
+ipcMain.handle('quit-app', () => {
+  app.isQuitting = true;
+  app.quit();
+});
 
-app.whenReady().then(() => {
-  createWindow();
-  startPolling();
-  checkEdaRunning().then(running => {
-    if (running) {
-      edaWasRunning = true;
-      if (mainWindow && !isExpanded) mainWindow.show();
+if (gotTheLock) {
+  app.on('second-instance', (event, argv) => {
+    if (Array.isArray(argv) && argv.includes('--quit')) {
+      app.isQuitting = true;
+      app.quit();
+      return;
+    }
+    if (mainWindow) {
+      mainWindow.show();
+      mainWindow.focus();
     }
   });
-});
 
-app.on('window-all-closed', (e) => e.preventDefault());
-app.on('before-quit', () => { 
-  app.isQuitting = true; 
-  try { execSync(`taskkill /F /IM bridge-server.exe /T`); } catch (e) {}
-  try { execSync(`taskkill /F /IM node.exe /T`); } catch (e) {}
-});
+  app.whenReady().then(() => {
+    migrateConfigOnStartup();
+    createWindow();
+    startPolling();
+    checkEdaRunning().then((running) => {
+      if (running) {
+        edaWasRunning = true;
+        if (mainWindow && !isExpanded) mainWindow.show();
+      }
+    });
+  });
+
+  app.on('window-all-closed', () => {
+    // 悬浮球窗口关闭时隐藏，应用留在后台；真正退出通过 quit-app / before-quit 完成。
+  });
+
+  app.on('before-quit', () => {
+    app.isQuitting = true;
+    killBackend();
+  });
+}

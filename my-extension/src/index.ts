@@ -1,4 +1,4 @@
-﻿import extensionConfig from '../extension.json' with { type: 'json' };
+import extensionConfig from '../extension.json' with { type: 'json' };
 
 let isGenerating = false;
 let lastCircuitConfig: any = null;
@@ -31,6 +31,36 @@ const NET_TO_PIN_NAMES: Record<string, string[]> = {
 
 function normalizePinName(name: string): string {
 return (name || '').toUpperCase().replace(/[^A-Z0-9+\-]/g, '');
+}
+
+// EDA API 返回的 Pin 对象优先通过 getState_* 读取；同时保留属性读取兜底，
+// 避免访问 protected 字段导致类型检查失败或 SDK 升级后运行期失效。
+function getPinNumber(pin: any): string {
+try {
+if (pin && typeof pin.getState_PinNumber === 'function') return String(pin.getState_PinNumber());
+} catch (e) {}
+return String(pin?.pinNumber ?? '');
+}
+
+function getPinName(pin: any): string {
+try {
+if (pin && typeof pin.getState_PinName === 'function') return String(pin.getState_PinName());
+} catch (e) {}
+return String(pin?.pinName ?? '');
+}
+
+function getPinX(pin: any): number {
+try {
+if (pin && typeof pin.getState_X === 'function') return Number(pin.getState_X());
+} catch (e) {}
+return Number(pin?.x ?? 0);
+}
+
+function getPinY(pin: any): number {
+try {
+if (pin && typeof pin.getState_Y === 'function') return Number(pin.getState_Y());
+} catch (e) {}
+return Number(pin?.y ?? 0);
 }
 
 function pinMatchesNet(pinName: string, netName: string): boolean {
@@ -102,7 +132,7 @@ if (r && r.length > 0) return r[0];
 } catch (e) {}
 
 try {
-const r = await eda.lib_Device.getByLcscIds(lcsc);
+const r = await eda.lib_Device.getByLcscIds([lcsc]);
 if (r && r.length > 0) return r[0];
 } catch (e) {}
 
@@ -111,16 +141,6 @@ const r = await eda.lib_Device.search(lcsc, undefined, undefined, undefined, 10,
 if (r && r.length > 0) {
 const exact = r.find((x: any) => (x.supplierId || x.lcsc || '') === lcsc);
 if (exact) return exact;
-if (/^C\d{6,9}$/.test(lcsc)) {
-for (let i = 1; i < lcsc.length; i++) {
-const shorter = lcsc.substring(0, i) + lcsc.substring(i + 1);
-const match = r.find((x: any) => (x.supplierId || x.lcsc || '') === shorter);
-if (match) {
-log.push(`🔧 lcsc 模糊匹配：${lcsc} → ${shorter}`);
-return match;
-}
-}
-}
 }
 } catch (e) {}
 
@@ -162,9 +182,9 @@ temp.getState_PrimitiveId()
 );
 await eda.sch_PrimitiveComponent.delete(temp.getState_PrimitiveId());
 return (pins || []).map((p: any) => ({
-pinNumber: p.pinNumber,
-pinName: p.pinName,
-pinType: p.pinType || '',
+pinNumber: getPinNumber(p),
+pinName: getPinName(p),
+pinType: (typeof p.getState_PinType === 'function' ? p.getState_PinType() : p.pinType) || '',
 }));
 } catch (e) {
 if (temp) {
@@ -202,15 +222,64 @@ return null;
 return null;
 }
 
+function getWireNet(wire: any): string {
+try {
+if (typeof wire?.getState_Net === 'function') {
+const n = wire.getState_Net();
+if (n) return String(n);
+}
+if (typeof wire?.getState_NetName === 'function') {
+const n = wire.getState_NetName();
+if (n) return String(n);
+}
+} catch (e) {}
+return '未命名';
+}
+
+function getWirePointGroups(wire: any): number[][] {
+let line: any = null;
+try {
+if (wire && typeof wire.getState_Line === 'function') line = wire.getState_Line();
+} catch (e) {}
+if (!line || !Array.isArray(line)) return [];
+if (line.length > 0 && Array.isArray(line[0])) {
+return line.filter((p: any) => Array.isArray(p) && p.length >= 4);
+}
+return line.length >= 4 ? [line] : [];
+}
+
+function extractWireSegments(wire: any, wireIdx: number): LineSegment[] {
+const net = getWireNet(wire);
+const segments: LineSegment[] = [];
+for (const points of getWirePointGroups(wire)) {
+for (let j = 0; j + 3 < points.length; j += 2) {
+segments.push({
+net,
+x1: Number(points[j]),
+y1: Number(points[j + 1]),
+x2: Number(points[j + 2]),
+y2: Number(points[j + 3]),
+wireIdx,
+});
+}
+}
+return segments;
+}
+
 async function fetchAllWiresWithRetry(maxRetries: number = 5, delayMs: number = 600): Promise<{ wires: any[]; retries: number } | null> {
+let gotResponse = false;
 for (let i = 0; i < maxRetries; i++) {
 try {
 const wires = await eda.sch_PrimitiveWire.getAll();
-if (wires && Array.isArray(wires) && wires.length > 0) return { wires, retries: i };
+if (Array.isArray(wires)) {
+gotResponse = true;
+if (wires.length > 0) return { wires, retries: i };
+}
 } catch (e) {}
 if (i < maxRetries - 1) await sleep(delayMs);
 }
-return null;
+// 区分“接口调用失败”和“画布确实没有走线”。
+return gotResponse ? { wires: [], retries: maxRetries } : null;
 }
 
 function detectSignalShorts(netToPins: Record<string, any[]>, pinsByRef: Record<string, any[]>): string[] {
@@ -265,11 +334,7 @@ return lines.join('\n');
 const { wires } = fetched;
 const segments: LineSegment[] = [];
 for (let i = 0; i < wires.length; i++) {
-let net = '未命名';
-try { net = wires[i].getState_Net?.() || wires[i].getState_NetName?.() || '未命名'; } catch (e) {}
-const points = wires[i].getState_Points?.() ?? wires[i].getState_Line?.() ?? null;
-if (!points || !Array.isArray(points) || points.length < 4) continue;
-for (let j = 0; j < points.length - 2; j += 2) segments.push({ net, x1: points[j], y1: points[j + 1], x2: points[j + 2], y2: points[j + 3], wireIdx: i });
+segments.push(...extractWireSegments(wires[i], i));
 }
 const overlaps: OverlapInfo[] = [];
 for (let i = 0; i < segments.length; i++) {
@@ -293,10 +358,14 @@ return lines.join('\n');
 
 export async function checkWireOverlaps(): Promise<void> { await checkOverlapsInternal(false); }
 
-async function executeCircuitJson(jsonStr: string): Promise<void> {
+interface ExecutionOutcome { ok: boolean; error?: string; report?: string; }
+
+async function executeCircuitJson(jsonStr: string): Promise<ExecutionOutcome> {
+const outcome: ExecutionOutcome = { ok: false, error: '未知错误' };
 if (isGenerating) {
 eda.sys_Dialog.showInformationMessage('⚠️ 正在生成中，请稍候…', '提示');
-return;
+outcome.error = '已有电路生成任务正在执行';
+return outcome;
 }
 
 // 🌟 检查画布是否为空
@@ -314,7 +383,10 @@ return /^[A-Z]+\d+$/i.test(designator);
 if (realComps.length > 0) {
 // 发现有元件，弹窗询问用户是否强制继续
 const shouldContinue = confirm('⚠️ 检测到画布上似乎已有元件（或图框）。\n如果确认画布是空的，请点击“确定”继续生成；\n如果画布真的有元件，请点击“取消”并手动新建工程。');
-if (!shouldContinue) return;
+if (!shouldContinue) {
+outcome.error = '用户取消生成';
+return outcome;
+}
 }
 } catch (e) {}
 
@@ -333,16 +405,30 @@ if ((eda.sys_Message as any)?.showLoading) {
 try {
 let config: any;
 try { config = JSON.parse(jsonStr); }
-catch (e) { eda.sys_Dialog.showInformationMessage(`JSON 解析失败: ${String(e)}`, '错误'); return; }
+catch (e) {
+outcome.error = `JSON 解析失败: ${String(e)}`;
+log.push(`❌ ${outcome.error}`);
+return outcome;
+}
 
 const { components } = config;
 if (!Array.isArray(components)) {
-eda.sys_Dialog.showInformationMessage('JSON 格式错误', '错误');
-return;
+outcome.error = 'JSON 格式错误';
+log.push(`❌ ${outcome.error}`);
+return outcome;
+}
+
+// 供“全坐标报告”使用，必须在解析成功后立即保存。
+lastCircuitConfig = config;
+
+if (Array.isArray(config.warnings) && config.warnings.length > 0) {
+log.push('=== 生成警告 ===');
+for (const warning of config.warnings) log.push(`⚠️ ${String(warning)}`);
 }
 
 const pinsByRef: Record<string, any[]> = {};
 const usedDesignators = new Set<string>();
+const failedComponents: string[] = [];
 
 log.push(`=== 放置元件 (${components.length} 个) ===`);
 
@@ -363,7 +449,7 @@ const r = await eda.lib_Device.search(comp.name, undefined, undefined, undefined
 if (r && r.length > 0) { target = r[0]; log.push(`🔧 兜底搜索: ${comp.ref} 找到 ${r[0].name || r[0].description}`); }
 } catch (e) {}
 }
-if (!target || !target.uuid) { log.push(`❌ 未找到: ${comp.ref} (lcsc=${comp.lcsc})`); continue; }
+if (!target || !target.uuid) { log.push(`❌ 未找到: ${comp.ref} (lcsc=${comp.lcsc})`); failedComponents.push(comp.ref); continue; }
 
 const rotation = comp.rotation ?? 0;
 const x = Math.round(comp.x || 500);
@@ -375,8 +461,8 @@ created = await eda.sch_PrimitiveComponent.create(
 { libraryUuid: '0819f05c4eef4c71ace90d822a990e87', uuid: target.uuid },
 x, y, '', rotation, false, true, true
 );
-} catch (e) { log.push(`❌ ${comp.ref} create 异常: ${String(e).substring(0, 100)}`); continue; }
-if (!created) { log.push(`❌ ${comp.ref} create 返回空`); continue; }
+} catch (e) { log.push(`❌ ${comp.ref} create 异常: ${String(e).substring(0, 100)}`); failedComponents.push(comp.ref); continue; }
+if (!created) { log.push(`❌ ${comp.ref} create 返回空`); failedComponents.push(comp.ref); continue; }
 
 let fd = comp.ref;
 if (usedDesignators.has(fd)) fd = `${fd}_${usedDesignators.size + 1}`;
@@ -386,7 +472,7 @@ try { await eda.sch_PrimitiveComponent.modify(created.getState_PrimitiveId(), { 
 
 const pins = await eda.sch_PrimitiveComponent.getAllPinsByPrimitiveId(created.getState_PrimitiveId());
 const refPinsRaw: any[] = [];
-if (pins) for (const pin of pins) refPinsRaw.push({ x: pin.x, y: pin.y, pinName: pin.pinName, pinNumber: pin.pinNumber, ref: fd });
+if (pins) for (const pin of pins) refPinsRaw.push({ x: getPinX(pin), y: getPinY(pin), pinName: getPinName(pin), pinNumber: getPinNumber(pin), ref: fd, primitive: pin });
 
 let cx = x, cy = y;
 if (refPinsRaw.length > 0) {
@@ -499,7 +585,11 @@ log.push(`=== 布线 ===`);
 
 const allPins: any[] = [];
 for (const ref of Object.keys(pinsByRef)) for (const pin of pinsByRef[ref]) allPins.push(pin);
-if (allPins.length === 0) { eda.sys_Dialog.showInformationMessage(log.join('\n'), '执行报告'); return; }
+if (allPins.length === 0) {
+outcome.error = '没有可用的元件引脚，无法布线';
+log.push(`❌ ${outcome.error}`);
+return outcome;
+}
 
 const allY = allPins.map(p => p.y);
 const maxYGlobal = Math.max(...allY);
@@ -608,6 +698,28 @@ unusedRefs.length = 0;
 for (const u of unusedSetNow) unusedRefs.push(u);
 }
 
+// 把 unused 引脚真正在 EDA 里打上不连接（NC）标记。
+let ncMarked = 0, ncFailed = 0;
+for (const ref of Object.keys(pinsByRef)) {
+for (const pin of pinsByRef[ref]) {
+const key = `${pin.ref}.${pin.pinNumber}`;
+if (inNetKeysNow.has(key) || !unusedSetNow.has(key)) continue;
+try {
+if (pin.primitive && typeof pin.primitive.setState_NoConnected === 'function') {
+const editablePin = typeof pin.primitive.toAsync === 'function' ? pin.primitive.toAsync() : pin.primitive;
+editablePin.setState_NoConnected(true);
+if (typeof editablePin.done === 'function') await editablePin.done();
+ncMarked++;
+} else {
+ncFailed++;
+}
+} catch (e) { ncFailed++; }
+}
+}
+if (ncMarked > 0 || ncFailed > 0) {
+log.push(`🔧 不连接(NC)标记: ${ncMarked} 成功 / ${ncFailed} 失败`);
+}
+
 const allPinKeys = new Set<string>();
 for (const ref of Object.keys(pinsByRef)) for (const pin of pinsByRef[ref]) allPinKeys.add(`${pin.ref}.${pin.pinNumber}`);
 const inNetKeys = new Set<string>();
@@ -635,8 +747,21 @@ for (const line of shortReports) log.push(line);
 
 const overlapReport = await checkOverlapsInternal(true);
 log.push(overlapReport);
+
+if (failedComponents.length > 0) {
+outcome.ok = false;
+outcome.error = `部分元件未能放置: ${failedComponents.join(', ')}`;
+} else {
+outcome.ok = true;
+outcome.error = undefined;
 }
-catch (e) { log.push(''); log.push(`❌ 严重错误: ${String(e)}`); }
+}
+catch (e) {
+outcome.ok = false;
+outcome.error = `严重错误: ${String(e)}`;
+log.push('');
+log.push(`❌ ${outcome.error}`);
+}
 finally {
 isGenerating = false;
 // 🌟 关闭 Loading 遮罩
@@ -645,12 +770,22 @@ try { if ((eda.sys_Message as any)?.hideLoading) (eda.sys_Message as any).hideLo
 const elapsed = Math.round((Date.now() - startTime) / 1000);
 log.push('');
 log.push('⏱️ 本次生成总耗时: ' + elapsed + ' 秒');
-eda.sys_Dialog.showInformationMessage(log.join('\\n'), '✅ 执行报告 · 生成完成');
+const report = log.join('\n');
+outcome.report = report;
+const title = outcome.ok ? '✅ 执行报告 · 生成完成' : '❌ 执行报告 · 生成失败';
+eda.sys_Dialog.showInformationMessage(report, title);
 }
+return outcome;
 }
 
 export async function generateFromQuery(): Promise<void> {
-const CIRCUIT_JSON = JSON.stringify({ components: [{ ref: 'U1', lcsc: 'C84681', x: 450, y: 450, rotation: 0, name: 'CH340C' }], nets: { '5V': ['U1'], 'GND': ['U1'], '3V3': ['U1'] }, unused: [] }, null, 2);
+// 这里不是“读取查询文件”，而是高级用户手动粘贴 JSON 的入口。
+// 示例改为引脚级网络，避免旧示例中 U1 这种元件级网络对非无源器件无法匹配的问题。
+const CIRCUIT_JSON = JSON.stringify({
+components: [{ ref: 'U1', lcsc: 'C84681', x: 450, y: 450, rotation: 0, name: 'CH340C' }],
+nets: { '5V': ['U1.16'], 'GND': ['U1.1'], '3V3': ['U1.4'] },
+unused: [],
+}, null, 2);
 eda.sys_Dialog.showInputDialog('粘贴电路 JSON：', '确认后放置元件并连线', '生成电路', 'text', CIRCUIT_JSON, {},
 async (input: string) => { if (input) await executeCircuitJson(input); });
 }
@@ -675,7 +810,24 @@ const pins = await handleGetPins(msg.uuid, msg.libraryUuid);
 eda.sys_WebSocket.send(WS_ID, JSON.stringify({ type: 'get-pins-result', requestId: msg.requestId, pins }));
 return;
 }
-if (msg.type === 'generate-circuit') await executeCircuitJson(msg.data);
+if (msg.type === 'generate-circuit') {
+let result: ExecutionOutcome;
+try {
+result = await executeCircuitJson(msg.data);
+} catch (e) {
+result = { ok: false, error: String(e) };
+}
+try {
+eda.sys_WebSocket.send(WS_ID, JSON.stringify({
+type: 'generate-circuit-result',
+requestId: msg.requestId,
+ok: result.ok,
+error: result.error || '',
+}));
+} catch (e) {
+console.error('发送生成结果失败:', e);
+}
+}
 } catch (e) { console.error('处理消息失败:', e); }
 },
 () => {
@@ -692,18 +844,30 @@ try {
 const reportLines: string[] = [];
 const allComponents = await eda.sch_PrimitiveComponent.getAll();
 const wires = await eda.sch_PrimitiveWire.getAll();
-const segments: { x1: number; y1: number; x2: number; y2: number }[] = [];
-for (const wire of wires || []) {
-const points = wire.getState_Points?.() ?? wire.getState_Line?.() ?? null;
-if (!points || !Array.isArray(points) || points.length < 4) continue;
-for (let j = 0; j < points.length - 2; j += 2) {
-segments.push({ x1: points[j], y1: points[j + 1], x2: points[j + 2], y2: points[j + 3] });
-}
-}
+const segments: LineSegment[] = [];
+let wireIdx = 0;
+for (const wire of wires || []) segments.push(...extractWireSegments(wire, wireIdx++));
 
-function nearestDist(px: number, py: number): number {
+const cfg = lastCircuitConfig || {};
+const allNets = (cfg.nets && typeof cfg.nets === 'object') ? cfg.nets : {};
+const normNet = (name: string): string => String(name || '').toUpperCase().replace(/^NET_/, '');
+const pinNetMap = new Map<string, Set<string>>();
+for (const n of Object.keys(allNets)) {
+const items = allNets[n];
+if (!Array.isArray(items)) continue;
+for (const item of items) {
+if (typeof item !== 'string' || !item.includes('.')) continue;
+if (!pinNetMap.has(item)) pinNetMap.set(item, new Set<string>());
+pinNetMap.get(item)!.add(normNet(n));
+}
+}
+const hasConfig = Object.keys(allNets).length > 0;
+const unusedSet = new Set<string>(Array.isArray(cfg.unused) ? cfg.unused : []);
+
+function nearestDist(px: number, py: number, nets?: Set<string>): number {
 let minD = Infinity;
 for (const seg of segments) {
+if (nets && nets.size > 0 && !nets.has(normNet(seg.net))) continue;
 const dx = seg.x2 - seg.x1, dy = seg.y2 - seg.y1;
 const l2 = dx * dx + dy * dy;
 if (l2 === 0) {
@@ -719,16 +883,8 @@ if (d < minD) minD = d;
 return minD;
 }
 
-const cfg = lastCircuitConfig || {};
-const allNets = cfg.nets || {};
-const netKeys = new Set<string>();
-for (const n of Object.keys(allNets)) {
-for (const item of allNets[n]) {
-if (typeof item === 'string') netKeys.add(item);
-}
-}
-
 reportLines.push(`=== 器件 (共 ${allComponents?.length ?? 0} 个) ===`);
+if (!hasConfig) reportLines.push('（未加载本次生成网表：只按任意走线的几何距离检查，不能证明网络名正确）');
 for (const comp of allComponents || []) {
 const designator = comp.getState_Designator?.() || '';
 if (!designator) {
@@ -739,14 +895,30 @@ continue;
 reportLines.push(`【${designator}】`);
 const pins = await eda.sch_PrimitiveComponent.getAllPinsByPrimitiveId(comp.getState_PrimitiveId());
 if (pins) for (const pin of pins) {
-const pinKey = `${designator}.${pin.pinNumber}`;
-if (!netKeys.has(pinKey)) {
-// 未分配的引脚（含排针空脚、CH340 未用脚）直接显示 ✅ 距离 0.00
-reportLines.push(`  ✅ ${pin.pinNumber} (${pin.pinName}): (${pin.x}, ${pin.y}) 距离=0.00`);
+const pinNumber = getPinNumber(pin);
+const pinName = getPinName(pin);
+const px = getPinX(pin);
+const py = getPinY(pin);
+const pinKey = `${designator}.${pinNumber}`;
+const netsOfPin = pinNetMap.get(pinKey);
+
+if (!hasConfig) {
+const d = nearestDist(px, py);
+reportLines.push(`  ${d < 1 ? '✅' : '❌'} ${pinNumber} (${pinName}): (${px}, ${py}) 距离=${Number.isFinite(d) ? d.toFixed(2) : '无走线'}（无网表配置，仅几何）`);
 continue;
 }
-const d = nearestDist(pin.x, pin.y);
-reportLines.push(`  ${d < 1 ? '✅' : '❌'} ${pin.pinNumber} (${pin.pinName}): (${pin.x}, ${pin.y}) 距离=${d.toFixed(2)}`);
+if (!netsOfPin || netsOfPin.size === 0) {
+if (unusedSet.has(pinKey)) reportLines.push(`  ⚪ ${pinNumber} (${pinName}): (${px}, ${py}) 未使用（unused/NC）`);
+else reportLines.push(`  ❌ ${pinNumber} (${pinName}): (${px}, ${py}) 未分配网络`);
+continue;
+}
+const netLabel = [...netsOfPin].join('/');
+const d = nearestDist(px, py, netsOfPin);
+if (!Number.isFinite(d)) {
+reportLines.push(`  ❌ ${pinNumber} (${pinName}): (${px}, ${py}) 未找到网络 [${netLabel}] 的走线`);
+} else {
+reportLines.push(`  ${d < 1 ? '✅' : '❌'} ${pinNumber} (${pinName}): (${px}, ${py}) [${netLabel}] 距离=${d.toFixed(2)}`);
+}
 }
 }
 

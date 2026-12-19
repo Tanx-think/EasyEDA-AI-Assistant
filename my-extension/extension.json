@@ -2,8 +2,8 @@
 	"name": "my-extension",
 	"uuid": "9542885bcdc44a60b659547c84c62870",
 	"displayName": "自动电路生成器",
-	"description": "根据查询文件自动生成原理图与PCB",
-	"version": "1.0.0",
+	"description": "根据自然语言或粘贴的 JSON 自动生成原理图（不生成 PCB）",
+	"version": "1.0.1",
 	"publisher": "Tanx",
 	"engines": {
 		"eda": "^3.2.0"
@@ -35,7 +35,7 @@
 				"menuItems": [
 					{
 						"id": "GenerateFromQuery",
-						"title": "从查询文件生成原理图",
+						"title": "粘贴 JSON 生成电路",
 						"registerFn": "generateFromQuery"
 					},
 					{

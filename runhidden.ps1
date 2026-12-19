@@ -1,2 +1,2 @@
-Start-Process -FilePath "cmd" -ArgumentList "/c cd /d D:\jlceda-extension\ai-test && node bridge-server.js" -WindowStyle Hidden
-Start-Process -FilePath "cmd" -ArgumentList "/c cd /d D:\jlceda-extension\ai-desktop && npm start" -WindowStyle Hidden
+$script = Join-Path $PSScriptRoot 'start-nlce.bat'
+Start-Process -FilePath 'cmd.exe' -ArgumentList '/c', ('"' + $script + '"') -WindowStyle Hidden

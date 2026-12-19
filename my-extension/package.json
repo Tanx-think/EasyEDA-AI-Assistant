@@ -1,9 +1,9 @@
 {
-	"name": "pro-api-sdk",
+	"name": "nlce-extension",
 	"type": "module",
-	"version": "1.6.27",
-	"description": "JLCEDA & EasyEDA Professional Extension API Development Toolkit",
-	"author": "JLCEDA <support@lceda.cn>",
+	"version": "1.0.1",
+	"description": "NLCE 自动电路生成器（嘉立创 EDA 插件）",
+	"author": "NLCE",
 	"license": "Apache-2.0",
 	"homepage": "https://pro.lceda.cn/",
 	"bin": {
@@ -14,6 +14,7 @@
 	},
 	"scripts": {
 		"compile": "rimraf ./dist/ && tsx ./config/esbuild.prod.ts",
+		"typecheck": "tsc -p tsconfig.json --noEmit",
 		"lint": "eslint",
 		"fix": "eslint --fix",
 		"build": "npm run compile && tsx ./build/packaged.ts",

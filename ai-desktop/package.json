@@ -1,12 +1,13 @@
 {
   "name": "nlce-desktop",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "NLCE AI 助手桌面悬浮球",
   "author": "Tanx",
   "main": "main.js",
   "scripts": {
     "start": "electron .",
-    "pack": "electron-builder --dir"
+    "pack": "electron-builder --win portable",
+    "pack:dir": "electron-builder --dir"
   },
   "devDependencies": {
     "electron": "^33.0.0",
@@ -18,6 +19,19 @@
     "directories": {
       "output": "dist"
     },
+    "files": [
+      "main.js",
+      "preload.js",
+      "app.html",
+      "icon.png",
+      "package.json"
+    ],
+    "extraResources": [
+      {
+        "from": "../ai-test/bridge-server.exe",
+        "to": "ai-test/bridge-server.exe"
+      }
+    ],
     "win": {
       "target": "portable"
     }
